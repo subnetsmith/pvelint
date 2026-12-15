@@ -1,0 +1,397 @@
+//! pvelint: read the config files Proxmox VE keeps in /etc/pve and report
+//! firewall settings that do nothing and guests that can reach the host.
+//!
+//! The library takes file contents, not paths, so every check can be unit
+//! tested without a Proxmox box. main.rs does the reading and printing.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+}
+
+use Severity::{High, Low, Medium};
+
+impl Severity {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "low" => Some(Low),
+            "medium" => Some(Medium),
+            "high" => Some(High),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // pad, not write_str, so `{:<7}` in main.rs lines the columns up.
+        f.pad(match self {
+            Low => "LOW",
+            Medium => "MEDIUM",
+            High => "HIGH",
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub severity: Severity,
+    /// Path under /etc/pve, with `:line` when one line is to blame.
+    pub place: String,
+    pub message: String,
+}
+
+/// Relative path ("nodes/pve1/lxc/101.conf") to file contents.
+pub type Files = BTreeMap<String, String>;
+
+const CLUSTER_FW: &str = "firewall/cluster.fw";
+
+pub fn audit(files: &Files) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let cluster = Firewall::parse(files.get(CLUSTER_FW).map_or("", String::as_str));
+    cluster.report_ignored(CLUSTER_FW, &mut out);
+
+    // Guests whose firewall is switched on, to say who a dead master switch affects.
+    let mut guarded: Vec<&str> = Vec::new();
+    for (path, text) in files {
+        let parts: Vec<&str> = path.split('/').collect();
+        match parts[..] {
+            ["nodes", node, "host.fw"] => check_host_fw(path, node, text, cluster.on(), &mut out),
+            ["nodes", _, kind @ ("lxc" | "qemu-server"), file] => {
+                let Some(id) = file.strip_suffix(".conf") else { continue };
+                let conf = guest_config(text);
+                if kind == "lxc" {
+                    check_container(path, &conf, &mut out);
+                } else {
+                    check_vm(path, &conf, &mut out);
+                }
+                let fw_path = format!("firewall/{id}.fw");
+                if let Some(fw_text) = files.get(&fw_path) {
+                    let fw = Firewall::parse(fw_text);
+                    if fw.on() {
+                        guarded.push(id);
+                    }
+                    check_guest_fw(&fw_path, &fw, path, &conf, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    check_master_switch(&cluster, &guarded, &mut out);
+    out.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.place.cmp(&b.place)));
+    out
+}
+
+fn add(out: &mut Vec<Finding>, severity: Severity, place: String, message: impl Into<String>) {
+    out.push(Finding { severity, place, message: message.into() });
+}
+
+// ---------------------------------------------------------------- firewall
+
+/// The parts of a .fw file the checks need.
+#[derive(Default)]
+struct Firewall {
+    /// Valid options only: lower-case name -> (value, line). The last one wins.
+    options: BTreeMap<String, (String, usize)>,
+    /// Option lines Proxmox throws away because they are malformed.
+    ignored: Vec<(usize, String)>,
+    /// Rules that are not switched off with a leading '|'.
+    rules: usize,
+}
+
+impl Firewall {
+    fn parse(text: &str) -> Self {
+        let mut fw = Firewall::default();
+        let mut section = String::new();
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                section = line.to_ascii_lowercase();
+            } else if section == "[rules]" {
+                fw.rules += usize::from(!line.starts_with('|'));
+            } else if section == "[options]" {
+                // Proxmox needs exactly `name: value`. It logs anything else
+                // and carries on with the default, so `enable: 1 # on` is off.
+                let name_len = line.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                let (name, rest) = line.split_at(name_len.unwrap_or(line.len()));
+                let name = name.to_ascii_lowercase();
+                let value = rest.strip_prefix(':').map(str::trim);
+                match value {
+                    Some(v) if valid_option(&name, v) => {
+                        fw.options.insert(name, (v.to_string(), i + 1));
+                    }
+                    // Only report options this tool knows, so a new Proxmox
+                    // version with new options does not cause false alarms.
+                    _ if KNOWN.contains(&name.as_str()) => fw.ignored.push((i + 1, name)),
+                    _ => {}
+                }
+            }
+        }
+        fw
+    }
+
+    fn get(&self, name: &str) -> Option<(&str, usize)> {
+        self.options.get(name).map(|(v, line)| (v.as_str(), *line))
+    }
+
+    /// Only 1 is a lasting "on". In cluster.fw a bigger number is a timestamp
+    /// that keeps the firewall on for 60 seconds as a test.
+    fn on(&self) -> bool {
+        self.get("enable").is_some_and(|(v, _)| v.parse() == Ok(1u64))
+    }
+
+    fn report_ignored(&self, path: &str, out: &mut Vec<Finding>) {
+        for (line, name) in &self.ignored {
+            add(
+                out,
+                High,
+                format!("{path}:{line}"),
+                format!("Proxmox ignores this '{name}' line and uses the default: write 'name: value' with nothing after it, not even a # comment"),
+            );
+        }
+    }
+}
+
+const KNOWN: [&str; 5] = ["enable", "policy_in", "policy_out", "macfilter", "ipfilter"];
+
+fn valid_option(name: &str, value: &str) -> bool {
+    match name {
+        // Guests and hosts allow 0 or 1, cluster.fw any number; on() copes with both.
+        "enable" => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+        "macfilter" | "ipfilter" => value == "0" || value == "1",
+        "policy_in" | "policy_out" => {
+            ["ACCEPT", "DROP", "REJECT"].iter().any(|p| p.eq_ignore_ascii_case(value))
+        }
+        _ => true,
+    }
+}
+
+fn check_master_switch(cluster: &Firewall, guarded: &[&str], out: &mut Vec<Finding>) {
+    if cluster.on() {
+        if let Some((v, line)) = cluster.get("policy_in") {
+            if v.eq_ignore_ascii_case("ACCEPT") {
+                add(out, Medium, format!("{CLUSTER_FW}:{line}"), "policy_in is ACCEPT: every port on the Proxmox hosts is open unless a rule blocks it");
+            }
+        }
+        return;
+    }
+    let enable = cluster.get("enable");
+    let place = enable.map_or(CLUSTER_FW.to_string(), |(_, line)| format!("{CLUSTER_FW}:{line}"));
+    let why = match enable {
+        Some((v, _)) if v.parse() != Ok(0u64) => "'enable' is a timestamp, which only lasts 60 seconds",
+        _ => "it needs 'enable: 1' under [OPTIONS]",
+    };
+    let mut wasted = Vec::new();
+    if !guarded.is_empty() {
+        wasted.push(format!("the firewall of guest {}", guarded.join(", ")));
+    }
+    if cluster.rules > 0 {
+        wasted.push(format!("{} datacenter rule(s)", cluster.rules));
+    }
+    if wasted.is_empty() {
+        add(out, Low, place, format!("the datacenter firewall is off, so Proxmox filters nothing ({why}); fine if another firewall does the job"));
+    } else {
+        add(out, High, place, format!("the datacenter firewall is off, so {} does nothing ({why}); allow your own access to ports 8006 and 22 before you turn it on", wasted.join(" and ")));
+    }
+}
+
+fn check_host_fw(path: &str, node: &str, text: &str, cluster_on: bool, out: &mut Vec<Finding>) {
+    let fw = Firewall::parse(text);
+    fw.report_ignored(path, out);
+    if let (true, Some(("0", line))) = (cluster_on, fw.get("enable")) {
+        add(out, Medium, format!("{path}:{line}"), format!("the firewall is off for host {node} itself: its web UI, SSH and other ports are unfiltered"));
+    }
+}
+
+fn check_guest_fw(path: &str, fw: &Firewall, conf_path: &str, conf: &[Entry], out: &mut Vec<Finding>) {
+    fw.report_ignored(path, out);
+    if !fw.on() {
+        if fw.rules > 0 {
+            add(out, High, path.to_string(), format!("{} rule(s) here do nothing: this guest's firewall is off, it needs 'enable: 1' under [OPTIONS]", fw.rules));
+        }
+        return;
+    }
+    // The third switch: each network card has its own flag, and it is off unless set.
+    for e in conf.iter().filter(|e| is_numbered(&e.key, "net")) {
+        if !props(&e.value).any(|(k, v)| k == "firewall" && truthy(v)) {
+            add(out, High, format!("{conf_path}:{}", e.line), format!("{} has no firewall=1, so this guest's firewall rules skip it", e.key));
+        }
+    }
+    if let Some((v, line)) = fw.get("policy_in") {
+        if v.eq_ignore_ascii_case("ACCEPT") {
+            add(out, Medium, format!("{path}:{line}"), "policy_in is ACCEPT: every port is open unless a rule blocks it");
+        }
+    }
+    if let Some(("0", line)) = fw.get("macfilter") {
+        add(out, Medium, format!("{path}:{line}"), "macfilter is off: this guest can send traffic with another machine's MAC address");
+    }
+}
+
+// ------------------------------------------------------------------ guests
+
+struct Entry {
+    key: String,
+    value: String,
+    line: usize,
+}
+
+/// `key: value` lines of the running config. Snapshots and pending changes
+/// follow in [sections] and repeat the same keys, so reading stops there.
+fn guest_config(text: &str) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.starts_with('[') {
+            break;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        // Raw LXC settings may use `lxc.key = value` as well.
+        let sep = if line.starts_with("lxc.") { &[':', '='][..] } else { &[':'][..] };
+        if let Some((key, value)) = line.split_once(sep) {
+            entries.push(Entry { key: key.trim().into(), value: value.trim().into(), line: i + 1 });
+        }
+    }
+    entries
+}
+
+/// Split `virtio=...,bridge=vmbr0,firewall=1`. A part without '=' gets an empty key.
+fn props(value: &str) -> impl Iterator<Item = (&str, &str)> {
+    value.split(',').map(|p| p.trim().split_once('=').unwrap_or(("", p.trim())))
+}
+
+/// The words Proxmox accepts as a true boolean.
+fn truthy(v: &str) -> bool {
+    ["1", "on", "yes", "true"].iter().any(|t| t.eq_ignore_ascii_case(v))
+}
+
+/// "net0" is numbered "net"; "netfoo" and "net" are not.
+fn is_numbered(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn check_container(path: &str, conf: &[Entry], out: &mut Vec<Finding>) {
+    let find = |key: &str| conf.iter().rfind(|e| e.key == key); // the last one wins
+    // Proxmox treats a hand-written ID map as unprivileged too.
+    let privileged = !find("unprivileged").is_some_and(|e| truthy(&e.value)) && find("lxc.idmap").is_none();
+    // Root in a privileged container is root on the host, so the same slip costs more there.
+    let level = if privileged { High } else { Medium };
+
+    if privileged {
+        let nesting = find("features").filter(|e| props(&e.value).any(|(k, v)| k == "nesting" && truthy(v)));
+        if let Some(e) = nesting {
+            add(out, High, format!("{path}:{}", e.line), "privileged container with nesting=1: root inside is root on the host and can see the host's /proc and /sys");
+        } else {
+            add(out, Medium, path.to_string(), "privileged container (no 'unprivileged: 1'): root inside is root on the host if it breaks out");
+        }
+    }
+
+    for e in conf {
+        let place = || format!("{path}:{}", e.line);
+        match e.key.as_str() {
+            "lxc.apparmor.profile" if e.value == "unconfined" => {
+                add(out, level, place(), "AppArmor is off for this container, so nothing stops it from using risky kernel features");
+            }
+            // "a" means every device, the host's disks included.
+            "lxc.cgroup.devices.allow" | "lxc.cgroup2.devices.allow"
+                if e.value.split_whitespace().next() == Some("a") =>
+            {
+                add(out, level, place(), "container may open every device on the host, disks included; allow only the one it needs");
+            }
+            "lxc.cap.drop" if e.value.is_empty() => {
+                add(out, level, place(), "empty lxc.cap.drop gives back the powers LXC takes away, such as loading kernel modules");
+            }
+            "lxc.idmap" => {
+                // `u 0 0 65536`: container ID, host ID, how many.
+                let f: Vec<&str> = e.value.split_whitespace().collect();
+                if let [kind @ ("u" | "g"), _, "0", _] = f[..] {
+                    let who = if kind == "u" { "user" } else { "group" };
+                    add(out, High, place(), format!("ID map includes the host's root {who} (host ID 0), which undoes the point of an unprivileged container"));
+                }
+            }
+            key => {
+                let (source, read_only) = if key == "lxc.mount.entry" {
+                    // Same order as fstab: source, target, type, options.
+                    let f: Vec<&str> = e.value.split_whitespace().collect();
+                    (f.first().copied(), f.get(3).is_some_and(|o| o.split(',').any(|o| o == "ro")))
+                } else if is_numbered(key, "mp") {
+                    (
+                        props(&e.value).find(|(k, _)| k.is_empty() || *k == "volume").map(|(_, v)| v),
+                        props(&e.value).any(|(k, v)| k == "ro" && truthy(v)),
+                    )
+                } else {
+                    continue;
+                };
+                if let Some(dir) = source.and_then(sensitive_path) {
+                    if dir.ends_with("docker.sock") {
+                        // Read-only does not help: you can still connect to a socket.
+                        add(out, level, place(), format!("shares the host's Docker socket {dir}: whoever can use it can start a container that owns the host"));
+                    } else {
+                        let (level, how) = if read_only { (Medium, "read") } else { (level, "change") };
+                        add(out, level, place(), format!("shares the host's {dir} with the container, which may then {how} it; share a folder made for this instead"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The cleaned-up path if sharing it hands over the host. Device files such
+/// as /dev/dri are normal to share and stay quiet.
+fn sensitive_path(source: &str) -> Option<String> {
+    if !source.starts_with('/') {
+        return None; // a storage volume like local-lvm:vm-101-disk-1
+    }
+    // Clean up "//etc/", "/./etc" and "/srv/../etc" so spelling does not hide the target.
+    let mut parts: Vec<&str> = Vec::new();
+    for p in source.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(p),
+        }
+    }
+    let bad = match parts[..] {
+        ["etc", "localtime" | "timezone"] => false, // often shared, holds no secrets
+        [] | ["var" | "usr" | "dev" | "run"] | ["var", "lib"] => true,
+        ["etc" | "root" | "boot" | "proc" | "sys", ..] => true,
+        [.., last] => last == "docker.sock",
+    };
+    bad.then(|| format!("/{}", parts.join("/")))
+}
+
+fn check_vm(path: &str, conf: &[Entry], out: &mut Vec<Finding>) {
+    for e in conf.iter().filter(|e| e.key == "args") {
+        let mut words = e.value.split_whitespace();
+        while let Some(w) = words.next() {
+            if w != "-vnc" && w != "--vnc" {
+                continue;
+            }
+            // `0.0.0.0:77,password=on`: address, display number, options.
+            let Some(v) = words.next() else { break };
+            let mut opts = v.split(',');
+            let (host, _) = opts.next().and_then(|a| a.rsplit_once(':')).unwrap_or(("none", ""));
+            // No address at all (`-vnc :77`) means every address.
+            if v.starts_with("none") || v.starts_with("unix:") || ["127.0.0.1", "localhost", "[::1]"].contains(&host) {
+                continue;
+            }
+            let password = opts.any(|o| o == "password" || o == "password=on" || o.starts_with("password-secret="));
+            let place = format!("{path}:{}", e.line);
+            if password {
+                add(out, Medium, place, "VNC screen is open to the network; its password is cut to 8 characters and the picture is not encrypted");
+            } else {
+                add(out, High, place, "VNC screen is open to the network with no password: anyone who connects gets the keyboard and mouse; use 127.0.0.1 and an SSH tunnel");
+            }
+        }
+    }
+}
