@@ -42,9 +42,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     let files = load(Path::new(dir.as_deref().unwrap_or("/etc/pve")))?;
 
     let findings: Vec<_> = audit(&files).into_iter().filter(|f| f.severity >= min).collect();
-    let width = findings.iter().map(|f| f.place.len()).max().unwrap_or(0);
+    let width = findings.iter().map(|f| f.place().len()).max().unwrap_or(0);
     for f in &findings {
-        println!("{:<7} {:<width$}  {}", f.severity, f.place, f.message);
+        println!("{:<7} {:<width$}  {}", f.severity, f.place(), f.message);
     }
     let count = |s| findings.iter().filter(|f| f.severity == s).count();
     let guests = files.keys().filter(|p| p.ends_with(".conf")).count();

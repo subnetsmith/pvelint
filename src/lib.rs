@@ -41,9 +41,17 @@ impl fmt::Display for Severity {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Finding {
     pub severity: Severity,
-    /// Path under /etc/pve, with `:line` when one line is to blame.
-    pub place: String,
+    /// Path under /etc/pve.
+    pub path: String,
+    /// 1-based; 0 means no single line is to blame.
+    pub line: usize,
     pub message: String,
+}
+
+impl Finding {
+    pub fn place(&self) -> String {
+        if self.line == 0 { self.path.clone() } else { format!("{}:{}", self.path, self.line) }
+    }
 }
 
 /// Relative path ("nodes/pve1/lxc/101.conf") to file contents.
@@ -83,12 +91,12 @@ pub fn audit(files: &Files) -> Vec<Finding> {
         }
     }
     check_master_switch(&cluster, &guarded, &mut out);
-    out.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.place.cmp(&b.place)));
+    out.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| (&a.path, a.line).cmp(&(&b.path, b.line))));
     out
 }
 
-fn add(out: &mut Vec<Finding>, severity: Severity, place: String, message: impl Into<String>) {
-    out.push(Finding { severity, place, message: message.into() });
+fn add(out: &mut Vec<Finding>, severity: Severity, path: &str, line: usize, message: impl Into<String>) {
+    out.push(Finding { severity, path: path.to_string(), line, message: message.into() });
 }
 
 // ---------------------------------------------------------------- firewall
@@ -153,7 +161,8 @@ impl Firewall {
             add(
                 out,
                 High,
-                format!("{path}:{line}"),
+                path,
+                *line,
                 format!("Proxmox ignores this '{name}' line and uses the default: write 'name: value' with nothing after it, not even a # comment"),
             );
         }
@@ -178,13 +187,13 @@ fn check_master_switch(cluster: &Firewall, guarded: &[&str], out: &mut Vec<Findi
     if cluster.on() {
         if let Some((v, line)) = cluster.get("policy_in") {
             if v.eq_ignore_ascii_case("ACCEPT") {
-                add(out, Medium, format!("{CLUSTER_FW}:{line}"), "policy_in is ACCEPT: every port on the Proxmox hosts is open unless a rule blocks it");
+                add(out, Medium, CLUSTER_FW, line, "policy_in is ACCEPT: every port on the Proxmox hosts is open unless a rule blocks it");
             }
         }
         return;
     }
     let enable = cluster.get("enable");
-    let place = enable.map_or(CLUSTER_FW.to_string(), |(_, line)| format!("{CLUSTER_FW}:{line}"));
+    let line = enable.map_or(0, |(_, line)| line);
     let why = match enable {
         Some((v, _)) if v.parse() != Ok(0u64) => "'enable' is a timestamp, which only lasts 60 seconds",
         _ => "it needs 'enable: 1' under [OPTIONS]",
@@ -197,9 +206,9 @@ fn check_master_switch(cluster: &Firewall, guarded: &[&str], out: &mut Vec<Findi
         wasted.push(format!("{} datacenter rule(s)", cluster.rules));
     }
     if wasted.is_empty() {
-        add(out, Low, place, format!("the datacenter firewall is off, so Proxmox filters nothing ({why}); fine if another firewall does the job"));
+        add(out, Low, CLUSTER_FW, line, format!("the datacenter firewall is off, so Proxmox filters nothing ({why}); fine if another firewall does the job"));
     } else {
-        add(out, High, place, format!("the datacenter firewall is off, so {} does nothing ({why}); allow your own access to ports 8006 and 22 before you turn it on", wasted.join(" and ")));
+        add(out, High, CLUSTER_FW, line, format!("the datacenter firewall is off, which cancels {} ({why}); allow your own access to ports 8006 and 22 before you turn it on", wasted.join(" and ")));
     }
 }
 
@@ -207,7 +216,7 @@ fn check_host_fw(path: &str, node: &str, text: &str, cluster_on: bool, out: &mut
     let fw = Firewall::parse(text);
     fw.report_ignored(path, out);
     if let (true, Some(("0", line))) = (cluster_on, fw.get("enable")) {
-        add(out, Medium, format!("{path}:{line}"), format!("the firewall is off for host {node} itself: its web UI, SSH and other ports are unfiltered"));
+        add(out, Medium, path, line, format!("the firewall is off for host {node} itself: its web UI, SSH and other ports are unfiltered"));
     }
 }
 
@@ -215,23 +224,23 @@ fn check_guest_fw(path: &str, fw: &Firewall, conf_path: &str, conf: &[Entry], ou
     fw.report_ignored(path, out);
     if !fw.on() {
         if fw.rules > 0 {
-            add(out, High, path.to_string(), format!("{} rule(s) here do nothing: this guest's firewall is off, it needs 'enable: 1' under [OPTIONS]", fw.rules));
+            add(out, High, path, 0, format!("{} rule(s) here do nothing: this guest's firewall is off, it needs 'enable: 1' under [OPTIONS]", fw.rules));
         }
         return;
     }
     // The third switch: each network card has its own flag, and it is off unless set.
     for e in conf.iter().filter(|e| is_numbered(&e.key, "net")) {
         if !props(&e.value).any(|(k, v)| k == "firewall" && truthy(v)) {
-            add(out, High, format!("{conf_path}:{}", e.line), format!("{} has no firewall=1, so this guest's firewall rules skip it", e.key));
+            add(out, High, conf_path, e.line, format!("{} has no firewall=1, so this guest's firewall rules skip it", e.key));
         }
     }
     if let Some((v, line)) = fw.get("policy_in") {
         if v.eq_ignore_ascii_case("ACCEPT") {
-            add(out, Medium, format!("{path}:{line}"), "policy_in is ACCEPT: every port is open unless a rule blocks it");
+            add(out, Medium, path, line, "policy_in is ACCEPT: every port is open unless a rule blocks it");
         }
     }
     if let Some(("0", line)) = fw.get("macfilter") {
-        add(out, Medium, format!("{path}:{line}"), "macfilter is off: this guest can send traffic with another machine's MAC address");
+        add(out, Medium, path, line, "macfilter is off: this guest can send traffic with another machine's MAC address");
     }
 }
 
@@ -288,33 +297,32 @@ fn check_container(path: &str, conf: &[Entry], out: &mut Vec<Finding>) {
     if privileged {
         let nesting = find("features").filter(|e| props(&e.value).any(|(k, v)| k == "nesting" && truthy(v)));
         if let Some(e) = nesting {
-            add(out, High, format!("{path}:{}", e.line), "privileged container with nesting=1: root inside is root on the host and can see the host's /proc and /sys");
+            add(out, High, path, e.line, "privileged container with nesting=1: root inside is root on the host and can see the host's /proc and /sys");
         } else {
-            add(out, Medium, path.to_string(), "privileged container (no 'unprivileged: 1'): root inside is root on the host if it breaks out");
+            add(out, Medium, path, 0, "privileged container (no 'unprivileged: 1'): root inside is root on the host if it breaks out");
         }
     }
 
     for e in conf {
-        let place = || format!("{path}:{}", e.line);
         match e.key.as_str() {
             "lxc.apparmor.profile" if e.value == "unconfined" => {
-                add(out, level, place(), "AppArmor is off for this container, so nothing stops it from using risky kernel features");
+                add(out, level, path, e.line, "AppArmor is off for this container, which removes a main wall between it and the host");
             }
             // "a" means every device, the host's disks included.
             "lxc.cgroup.devices.allow" | "lxc.cgroup2.devices.allow"
                 if e.value.split_whitespace().next() == Some("a") =>
             {
-                add(out, level, place(), "container may open every device on the host, disks included; allow only the one it needs");
+                add(out, level, path, e.line, "container may open every device on the host, disks included; allow only the one it needs");
             }
             "lxc.cap.drop" if e.value.is_empty() => {
-                add(out, level, place(), "empty lxc.cap.drop gives back the powers LXC takes away, such as loading kernel modules");
+                add(out, level, path, e.line, "empty lxc.cap.drop gives back the powers LXC takes away, such as loading kernel modules");
             }
             "lxc.idmap" => {
                 // `u 0 0 65536`: container ID, host ID, how many.
                 let f: Vec<&str> = e.value.split_whitespace().collect();
                 if let [kind @ ("u" | "g"), _, "0", _] = f[..] {
                     let who = if kind == "u" { "user" } else { "group" };
-                    add(out, High, place(), format!("ID map includes the host's root {who} (host ID 0), which undoes the point of an unprivileged container"));
+                    add(out, High, path, e.line, format!("ID map includes the host's root {who} (host ID 0), which undoes the point of an unprivileged container"));
                 }
             }
             key => {
@@ -333,10 +341,10 @@ fn check_container(path: &str, conf: &[Entry], out: &mut Vec<Finding>) {
                 if let Some(dir) = source.and_then(sensitive_path) {
                     if dir.ends_with("docker.sock") {
                         // Read-only does not help: you can still connect to a socket.
-                        add(out, level, place(), format!("shares the host's Docker socket {dir}: whoever can use it can start a container that owns the host"));
+                        add(out, level, path, e.line, format!("shares the host's Docker socket {dir}: whoever can use it can start a container that owns the host"));
                     } else {
                         let (level, how) = if read_only { (Medium, "read") } else { (level, "change") };
-                        add(out, level, place(), format!("shares the host's {dir} with the container, which may then {how} it; share a folder made for this instead"));
+                        add(out, level, path, e.line, format!("shares the host's {dir} with the container, which may then {how} it; share a folder made for this instead"));
                     }
                 }
             }
@@ -386,12 +394,132 @@ fn check_vm(path: &str, conf: &[Entry], out: &mut Vec<Finding>) {
                 continue;
             }
             let password = opts.any(|o| o == "password" || o == "password=on" || o.starts_with("password-secret="));
-            let place = format!("{path}:{}", e.line);
             if password {
-                add(out, Medium, place, "VNC screen is open to the network; its password is cut to 8 characters and the picture is not encrypted");
+                add(out, Medium, path, e.line, "VNC screen is open to the network; its password is cut to 8 characters and the picture is not encrypted");
             } else {
-                add(out, High, place, "VNC screen is open to the network with no password: anyone who connects gets the keyboard and mouse; use 127.0.0.1 and an SSH tunnel");
+                add(out, High, path, e.line, "VNC screen is open to the network with no password: anyone who connects gets the keyboard and mouse; use 127.0.0.1 and an SSH tunnel");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ON: &str = "[OPTIONS]\nenable: 1\n";
+    const CT: &str = "nodes/pve1/lxc/101.conf";
+    const VM: &str = "nodes/pve1/qemu-server/200.conf";
+
+    /// Run the audit and keep "SEVERITY place" of each finding.
+    fn run(files: &[(&str, &str)]) -> Vec<String> {
+        let files = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
+        audit(&files).iter().map(|f| format!("{} {}", f.severity, f.place())).collect()
+    }
+
+    /// Findings for one container, with the datacenter firewall on to keep it quiet.
+    fn container(conf: &str) -> Vec<String> {
+        run(&[(CLUSTER_FW, ON), (CT, conf)])
+    }
+
+    #[test]
+    fn master_switch() {
+        let guest = [("firewall/101.fw", ON), (CT, "unprivileged: 1\nnet0: name=eth0,firewall=1")];
+        let with = |cluster| run(&[guest[0], guest[1], (CLUSTER_FW, cluster)]);
+        assert!(with(ON).is_empty());
+        assert_eq!(run(&guest), ["HIGH firewall/cluster.fw"]); // no cluster.fw at all
+        assert_eq!(with("[OPTIONS]\nenable: 0"), ["HIGH firewall/cluster.fw:2"]);
+        assert_eq!(with("[OPTIONS]\nenable: 1700000000"), ["HIGH firewall/cluster.fw:2"]);
+        assert_eq!(with("[RULES]\nenable: 1").len(), 1); // wrong section
+        assert_eq!(with("[OPTIONS]\nenable: 1\npolicy_in: accept"), ["MEDIUM firewall/cluster.fw:3"]);
+        // Nobody relies on it: worth a mention, not an alarm.
+        assert_eq!(run(&[(CT, "unprivileged: 1")]), ["LOW firewall/cluster.fw"]);
+    }
+
+    #[test]
+    fn malformed_options_are_ignored_like_proxmox_does() {
+        for bad in ["enable: 1 # on", "enable=1", "enable : 1", "enable: yes", "enable 1", "enable"] {
+            let fw = Firewall::parse(&format!("[OPTIONS]\n{bad}"));
+            assert!(!fw.on(), "{bad}");
+            assert_eq!(fw.ignored, [(2, "enable".to_string())], "{bad}");
+        }
+        for good in ["enable: 1", "enable:1", "  ENABLE:  1  "] {
+            let fw = Firewall::parse(&format!("[options]\n{good}"));
+            assert!(fw.on() && fw.ignored.is_empty(), "{good}");
+        }
+        let fw = Firewall::parse("[OPTIONS]\npolicy_out: DROP # strict\nsome_new_option: x y\n");
+        assert_eq!(fw.ignored, [(2, "policy_out".to_string())]);
+    }
+
+    #[test]
+    fn guest_switches() {
+        let ct = (CT, "unprivileged: 1\nnet0: name=eth0,bridge=vmbr0\nnet1: name=eth1,firewall=1");
+        let with = |fw| run(&[(CLUSTER_FW, ON), ct, ("firewall/101.fw", fw)]);
+        assert_eq!(with(ON), ["HIGH nodes/pve1/lxc/101.conf:2"]); // net0 only
+        assert_eq!(with("[RULES]\nIN DROP"), ["HIGH firewall/101.fw"]);
+        assert!(with("[RULES]\n|IN DROP\n# note").is_empty()); // no live rules, nothing lost
+        let fw = "[OPTIONS]\nenable: 1\npolicy_in: ACCEPT\nmacfilter: 0";
+        assert_eq!(with(fw)[1..], ["MEDIUM firewall/101.fw:3", "MEDIUM firewall/101.fw:4"]);
+    }
+
+    #[test]
+    fn host_switch() {
+        let off = ("nodes/pve1/host.fw", "[OPTIONS]\nenable: 0");
+        assert_eq!(run(&[(CLUSTER_FW, ON), off]), ["MEDIUM nodes/pve1/host.fw:2"]);
+    }
+
+    #[test]
+    fn privileged_containers() {
+        assert_eq!(container("hostname: a"), [format!("MEDIUM {CT}")]);
+        assert_eq!(container("features: keyctl=1,nesting=1"), [format!("HIGH {CT}:1")]);
+        assert!(container("unprivileged: 1\nfeatures: nesting=1").is_empty());
+        assert!(container("lxc.idmap: u 0 100000 65536").is_empty());
+        assert_eq!(container("unprivileged: 1\nlxc.idmap = u 0 0 1"), [format!("HIGH {CT}:2")]);
+        // A snapshot's settings are not the running ones.
+        assert!(container("unprivileged: 1\n[old]\nlxc.apparmor.profile: unconfined").is_empty());
+    }
+
+    #[test]
+    fn escape_settings_cost_more_when_privileged() {
+        for line in ["lxc.apparmor.profile = unconfined", "lxc.cgroup2.devices.allow: a *:* rwm", "lxc.cap.drop:"] {
+            assert_eq!(container(&format!("unprivileged: 1\n{line}")), [format!("MEDIUM {CT}:2")]);
+            assert_eq!(container(&format!("hostname: a\n{line}"))[0], format!("HIGH {CT}:2"));
+        }
+        assert!(container("unprivileged: 1\nlxc.cgroup2.devices.allow: c 226:0 rwm").is_empty());
+    }
+
+    #[test]
+    fn host_folders() {
+        for bad in ["/", "//etc/", "/srv/../etc/ssh", "/var", "/root/.ssh", "/run/docker.sock"] {
+            assert!(sensitive_path(bad).is_some(), "{bad}");
+        }
+        for ok in ["/mnt/films", "/dev/dri", "/dev/sdb1", "/var/lib/data", "/etc/localtime", "/etcetera", "local:vm-1"] {
+            assert!(sensitive_path(ok).is_none(), "{ok}");
+        }
+        let level = |line: &str| container(&format!("hostname: a\n{line}"))[0].clone();
+        assert_eq!(level("mp0: /etc,mp=/x"), format!("HIGH {CT}:2"));
+        assert_eq!(level("mp0: mp=/x,volume=/etc"), format!("HIGH {CT}:2"));
+        assert_eq!(level("lxc.mount.entry: /etc x none bind"), format!("HIGH {CT}:2"));
+        // Read-only helps for a folder but not for a socket.
+        assert_eq!(container("unprivileged: 1\nmp0: /etc,mp=/x,ro=1"), [format!("MEDIUM {CT}:2")]);
+        assert_eq!(level("mp0: /var/run/docker.sock,mp=/x,ro=1"), format!("HIGH {CT}:2"));
+    }
+
+    #[test]
+    fn vnc() {
+        let vm = |args: &str| run(&[(CLUSTER_FW, ON), (VM, &format!("args: {args}"))]);
+        assert_eq!(vm("-vnc 0.0.0.0:77"), [format!("HIGH {VM}:1")]);
+        assert_eq!(vm("-cpu host -vnc :77"), [format!("HIGH {VM}:1")]);
+        assert_eq!(vm("-vnc 0.0.0.0:77,password=off"), [format!("HIGH {VM}:1")]);
+        assert_eq!(vm("-vnc 0.0.0.0:77,password=on"), [format!("MEDIUM {VM}:1")]);
+        for ok in ["-vnc 127.0.0.1:77", "-vnc unix:/run/vm.sock", "-vnc none", "-vnc", "-cpu host"] {
+            assert!(vm(ok).is_empty(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn junk_does_not_panic() {
+        let junk = "é: ü\n[\n[OPTIONS]\n:\n=\n\u{0}\nenableé: 1\nmp0:\nargs: -vnc ,\nlxc.idmap: u\nnet0: ,=,";
+        run(&[(CLUSTER_FW, junk), ("firewall/101.fw", junk), (CT, junk), (VM, junk), ("nodes", junk)]);
     }
 }
