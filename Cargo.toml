@@ -1,0 +1,12 @@
+[package]
+name = "pvelint"
+version = "0.1.0"
+edition = "2021"
+description = "Check Proxmox VE configs for firewall rules that do nothing and containers that can reach the host"
+license = "MIT"
+repository = "https://github.com/subnetsmith/pvelint"
+readme = "README.md"
+keywords = ["proxmox", "lxc", "firewall", "security", "homelab"]
+categories = ["command-line-utilities"]
+
+[dependencies]
