@@ -1,0 +1,5 @@
+[OPTIONS]
+policy_in: DROP
+
+[RULES]
+IN SSH(ACCEPT) -source 192.0.2.0/24

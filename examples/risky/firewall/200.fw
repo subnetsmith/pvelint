@@ -1,0 +1,6 @@
+[OPTIONS]
+enable: 1 # turned on for the web server
+
+[RULES]
+IN ACCEPT -source 192.0.2.10 -p tcp -dport 5432
+|IN ACCEPT -p tcp -dport 22

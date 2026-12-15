@@ -1,0 +1,5 @@
+[OPTIONS]
+enable: 1
+
+[RULES]
+IN ACCEPT -source 192.0.2.0/24 -p tcp -dport 8006
