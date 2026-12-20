@@ -4,19 +4,12 @@
 
 Reads the Proxmox VE config in `/etc/pve` and lists firewall rules that do nothing and containers or VMs that are too open.
 
-```
-$ pvelint examples/risky
-HIGH    firewall/200.fw                    1 rule(s) here do nothing: this guest's firewall is off, it needs 'enable: 1' under [OPTIONS]
-HIGH    firewall/200.fw:2                  Proxmox ignores this 'enable' line and uses the default: write 'name: value' with nothing after it, not even a # comment
-HIGH    firewall/cluster.fw                the datacenter firewall is off, which cancels the firewall of guest 101 and 1 datacenter rule(s) (it needs 'enable: 1' under [OPTIONS]); allow your own access to ports 8006 and 22 before you turn it on
-HIGH    nodes/pve1/lxc/101.conf:4          privileged container with nesting=1: root inside is root on the host and can see the host's /proc and /sys
-HIGH    nodes/pve1/lxc/101.conf:7          shares the host's /etc with the container, which may then change it; share a folder made for this instead
-HIGH    nodes/pve1/lxc/101.conf:9          net0 has no firewall=1, so this guest's firewall rules skip it
-HIGH    nodes/pve1/lxc/101.conf:12         AppArmor is off for this container, which removes a main wall between it and the host
-HIGH    nodes/pve1/lxc/101.conf:13         container may open every device on the host, disks included; allow only the one it needs
-HIGH    nodes/pve1/qemu-server/200.conf:1  VNC screen is open to the network with no password: anyone who connects gets the keyboard and mouse; use 127.0.0.1 and an SSH tunnel
-3 guest(s) checked, 9 finding(s): 9 high, 0 medium, 0 low
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.svg">
+  <img alt="Terminal: pvelint examples/risky, with its real output on the included sample: guest firewall rules that do nothing, a datacenter firewall that is off, a privileged container sharing /etc, and an open VNC screen, each with the line to write instead" src="docs/demo-light.svg">
+</picture>
+
+Every finding ends with the fix: the line to write instead, or the command to run.
 
 ## Install
 
@@ -28,16 +21,25 @@ No Rust? Download a ready-to-run program for Linux, Windows or macOS from [Relea
 
 ## Use
 
-On a Proxmox host, as root. It reads `/etc/pve` by default and changes nothing:
+On a Proxmox host, as root. With no folder given it reads `/etc/pve`, or the current folder if that holds a copy. It changes nothing:
 
 ```
 pvelint
 ```
 
-On a copy of the folder, so nothing needs installing on the host. This one is set up well:
+On a copy of the folder, so nothing needs installing on the host. Leave out `priv/` and the `*.key` files: they hold private keys, and pvelint does not need them.
+
+```
+rsync -a --exclude priv --exclude '*.key' root@pve1:/etc/pve/ pve-copy/
+pvelint pve-copy
+```
+
+This sample is set up well:
 
 ```
 $ pvelint examples/good
+read examples/good: 2 guest config(s), 2 firewall file(s)
+
 2 guest(s) checked, 0 finding(s): 0 high, 0 medium, 0 low
 ```
 
@@ -48,7 +50,14 @@ $ pvelint examples
 pvelint: examples: no nodes/ folder here; point me at /etc/pve or a copy of it
 ```
 
-`--min medium` or `--min high` hides the smaller findings. Exit code is 0 when nothing is found, 1 when something is, 2 on an error, so it fits in a script or cron job.
+For scripts, `--json` prints every file it read and every finding with its fix (shortened here):
+
+```
+$ pvelint --json --min high examples/risky
+{"dir":"examples/risky","files":["firewall/101.fw",...],"findings":[{"severity":"high","path":"firewall/200.fw","line":0,"message":"1 rule(s) here do nothing: this guest's firewall is off","fix":"write 'enable: 1' under [OPTIONS] in this file (web UI: the guest's Firewall > Options > Firewall: Yes)"},...]}
+```
+
+`--min medium` or `--min high` hides the smaller findings. Exit code is 0 when nothing is found, 1 when something is, 2 on an error, so it fits in a script or cron job. Colour is used only on a terminal, and never when `NO_COLOR` is set.
 
 ## Why it's useful
 
@@ -57,7 +66,8 @@ A guest's firewall rules in Proxmox only work when three separate switches are o
 ## How it works
 
 - **Firewall switches:** reads `enable` in `cluster.fw`, `enable` in each guest's `.fw` file, and `firewall=1` on each `net` line, and reports rules that a switch cancels.
-- **Ignored lines:** Proxmox only accepts `name: value`. `enable: 1 # on` is thrown away with a log message and the firewall stays off, so malformed lines are reported.
+- **Ignored lines:** Proxmox only accepts `name: value`. `enable: 1 # on` is thrown away with a log message and the firewall stays off, so malformed lines are reported. In a guest or host file `enable` must be 0 or 1; only `cluster.fw` takes a bigger number (a timestamp for a 60-second test).
+- **Turning it on:** when the datacenter firewall goes on, Proxmox keeps the web UI (8006) and SSH (22) open to the host's own network. The fix says so, and tells you to add a VPN or other network to the `management` IP set first.
 - **Containers:** one without `unprivileged: 1` (or its own ID map) is privileged, which means root inside is root on the host. The same risky setting is HIGH there and MEDIUM in an unprivileged one.
 - **Shared folders:** cleans up the path first (`/srv/../etc` is `/etc`), then compares it with system folders and the Docker socket. Normal shares and devices like `/dev/dri` stay quiet.
 - **VMs:** looks for `args: -vnc 0.0.0.0:77`, which opens the VM's screen to the network, with no password unless you add one.
